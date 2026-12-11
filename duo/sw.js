@@ -3,7 +3,7 @@ importScripts('../version.js');
 
 const CACHE = `duo-${self.APP_VERSION}-${self.APP_BUILD}`;
 const SHELL = [
-  './', './index.html', './duo.css', './pairing.js', './app.js', './manifest.webmanifest',
+  './', './index.html', './duo.css', './pairing.js', './relay.js', './app.js', './manifest.webmanifest',
   './vendor/fflate.js', './vendor/qrcode.js', './vendor/jsQR.js',
   '../version.js', '../icons/icon-192.png', '../icons/icon-512.png',
 ];

@@ -3,7 +3,7 @@
 
 Run it after changing slim() in duo/pairing.js (both phones must have the same dictionary, i.e. the same page version):
     python tools/duo_dict.py            (needs: pip install playwright; a Chromium: set CHROMIUM=/path/to/chrome if Playwright's is not installed)
-It starts a controller and a camera page in headless Chromium (fake camera), captures their real slimmed SDPs and writes them
+It starts two pages (a camera and a controller, each offering once) in headless Chromium (fake camera), captures their real slimmed SDPs and writes them
 between the DICT-BEGIN / DICT-END markers. Prints the resulting code sizes."""
 import http.server, json, os, re, socketserver, sys, threading
 from pathlib import Path
@@ -29,24 +29,29 @@ CANDS = "\n".join(f"a=candidate:1 1 udp {prio} {ip} {p} typ host" for prio, ip, 
 def run():
     launch = dict(args=["--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream"])
     if os.environ.get("CHROMIUM"): launch["executable_path"] = os.environ["CHROMIUM"]
+    out = []
     with sync_playwright() as p:
         b = p.chromium.launch(**launch)
-        ctl = b.new_context().new_page()                                   # no camera permission: mDNS candidates, like a real controller
-        cam = b.new_context(permissions=["camera"]).new_page()
-        ctl.goto(URL); cam.goto(URL)
-        offer = ctl.evaluate("DuoPairing.createOffer().then(o => { window.__o = o; return o.code; })")
-        answer = cam.evaluate("""async (code) => { const s = await navigator.mediaDevices.getUserMedia({video:true});
-            const a = await DuoPairing.createAnswer(code, s.getVideoTracks()[0]); return a.code; }""", offer)
-        o_sdp = ctl.evaluate("(c) => DuoPairing.unpack(c).sdp", offer).replace("\r\n", "\n")
-        a_sdp = cam.evaluate("(c) => DuoPairing.unpack(c).sdp", answer).replace("\r\n", "\n")
+        a = b.new_context(permissions=["camera"]).new_page()                # has camera permission: real LAN addresses
+        c = b.new_context().new_page()                                      # no permission: mDNS candidates, like a real remote
+        a.goto(URL); c.goto(URL)
+        TRACK = "navigator.mediaDevices.getUserMedia({video:true}).then(s => s.getVideoTracks()[0])"
+        sdp = lambda pg, code: pg.evaluate("(c) => DuoPairing.unpack(c).sdp", code).replace("\r\n", "\n")
+        # both directions: a controller offer answered by the camera, and a camera offer answered by the controller
+        o = c.evaluate("DuoPairing.createOffer('controller').then(o => { window.__o = o; return o.code; })")
+        an = a.evaluate(f"async (code) => {{ const t = await {TRACK}; return (await DuoPairing.createAnswer(code, t)).code; }}", o)
+        out += [sdp(c, o), sdp(a, an)]
+        o = a.evaluate(f"async () => {{ const t = await {TRACK}; const o = await DuoPairing.createOffer('camera', t); window.__o = o; return o.code; }}")
+        an = c.evaluate("(code) => DuoPairing.createAnswer(code, null).then(a => a.code)", o)
+        out += [sdp(a, o), sdp(c, an)]
         b.close()
-        return o_sdp, a_sdp
+    return out
 
 try:
-    o_sdp, a_sdp = run()
+    sdps = run()
 finally:
     TMP.unlink(missing_ok=True)
-dict_text = CANDS + "\n" + o_sdp + a_sdp
+dict_text = CANDS + "\n" + "".join(sdps)
 src = PAIRING.read_text()
 src = re.sub(r"/\*DICT-BEGIN\*/.*?/\*DICT-END\*/", lambda m: "/*DICT-BEGIN*/\n  const DICT = " + json.dumps(dict_text) + ";\n  /*DICT-END*/", src, flags=re.S)
 PAIRING.write_text(src)

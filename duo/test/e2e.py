@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """End-to-end test of the phone-to-phone page: two browser contexts play the two phones (fake camera).
     python duo/test/e2e.py            (pip install playwright; CHROMIUM=/path/to/chrome if Playwright's own browser is not installed)
-Checks: QR round trip through a real rendered image, deep-link pairing, answer QR, live video, full-size and fast snapshots,
-zoom/torch commands, ping, re-pairing after a disconnect, the camera-side scanner loop, offline start. Screenshots -> build/duo-shots/."""
-import base64, http.server, os, socketserver, sys, threading, time
+The public relay (ntfy.sh) is replaced by a small local mock with the same wire behaviour (POST /<topic>, GET /<topic>/sse).
+Checks: ONE-scan pairing in both directions (remote shows the code / camera shows the code), the relay only sees ciphertext, QR round
+trip through a real rendered image, live video, snapshots, zoom/torch, ping, re-pairing, the fallback second QR when the relay is
+unreachable, the in-page scanner loop, offline start. Screenshots -> build/duo-shots/."""
+import base64, http.server, json, os, queue, socketserver, sys, threading, time, urllib.request
 from pathlib import Path
 from playwright.sync_api import sync_playwright, expect
 
@@ -22,6 +24,52 @@ class Quiet(http.server.SimpleHTTPRequestHandler):
 srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Quiet); srv.daemon_threads = True
 PORT = srv.server_address[1]; threading.Thread(target=srv.serve_forever, daemon=True).start()
 BASE = f"http://localhost:{PORT}/duo/"
+
+
+# ---- a local stand-in for ntfy.sh: POST /<topic> publishes, GET /<topic>/sse streams (since=all replays). /__fail?on=1 makes it return 503.
+RELAY = {"topics": {}, "log": [], "fail": False, "lock": threading.Lock()}
+class MockRelay(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def _cors(self): self.send_header("Access-Control-Allow-Origin", "*"); self.send_header("Access-Control-Allow-Headers", "*")
+    def do_OPTIONS(self): self.send_response(204); self._cors(); self.end_headers()
+    def do_POST(self):
+        topic = self.path.strip("/"); body = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()
+        with RELAY["lock"]:
+            RELAY["log"].append({"path": self.path, "body": body, "ctype": self.headers.get("Content-Type", "")})
+            if RELAY["fail"]: self.send_response(503); self._cors(); self.end_headers(); return
+            t = RELAY["topics"].setdefault(topic, {"msgs": [], "subs": []})
+            msg = {"id": str(len(t["msgs"]) + 1), "time": int(time.time()), "event": "message", "topic": topic, "message": body}
+            t["msgs"].append(msg)
+            for q in t["subs"]: q.put(msg)
+        self.send_response(200); self._cors(); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(json.dumps(msg).encode())
+    def do_GET(self):
+        if self.path.startswith("/__fail"):
+            RELAY["fail"] = "on=1" in self.path; self.send_response(200); self._cors(); self.end_headers(); return
+        if self.path.startswith("/__log"):
+            self.send_response(200); self._cors(); self.end_headers(); self.wfile.write(json.dumps(RELAY["log"]).encode()); return
+        topic = self.path.strip("/").split("/")[0]
+        RELAY["log"].append({"path": self.path, "body": "", "ctype": ""})
+        if RELAY["fail"]: self.send_response(503); self._cors(); self.end_headers(); return
+        q = queue.Queue()
+        with RELAY["lock"]:
+            t = RELAY["topics"].setdefault(topic, {"msgs": [], "subs": []}); t["subs"].append(q); old = list(t["msgs"]) if "since=all" in self.path else []
+        self.send_response(200); self._cors(); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
+        try:
+            self.wfile.write(b'event: open\ndata: {"event":"open"}\n\n'); self.wfile.flush()
+            for m in old: self.wfile.write(f"event: message\ndata: {json.dumps(m)}\n\n".encode()); self.wfile.flush()
+            while True:
+                try: m = q.get(timeout=10); self.wfile.write(f"event: message\ndata: {json.dumps(m)}\n\n".encode())
+                except queue.Empty: self.wfile.write(b": keepalive\n\n")
+                self.wfile.flush()
+        except Exception: pass
+        finally:
+            with RELAY["lock"]: t["subs"].remove(q)
+class ThreadingHTTP(socketserver.ThreadingMixIn, http.server.HTTPServer): daemon_threads = True
+relay = ThreadingHTTP(("127.0.0.1", 0), MockRelay); RPORT = relay.server_address[1]
+threading.Thread(target=relay.serve_forever, daemon=True).start()
+RELAY_URL = f"http://localhost:{RPORT}"
+def relay_fail(on): urllib.request.urlopen(f"http://127.0.0.1:{RPORT}/__fail?on={1 if on else 0}").read()
+def relay_log(): return json.loads(urllib.request.urlopen(f"http://127.0.0.1:{RPORT}/__log").read())
 
 # The fake Chromium camera has no zoom/torch: pretend it does and record what the page applies.
 SPY = """(() => {
@@ -48,45 +96,39 @@ with sync_playwright() as p:
     ctl_ctx = b.new_context(viewport=vp, permissions=["camera"], has_touch=True)      # controller scans with its camera
     cam_ctx = b.new_context(viewport=vp, permissions=["camera"], has_touch=True)
     cam_ctx.add_init_script(SPY)
+    for c in (ctl_ctx, cam_ctx): c.add_init_script(f"window.DUO_RELAY = '{RELAY_URL}';")
     ctl, cam = ctl_ctx.new_page(), cam_ctx.new_page()
     errors = []
     for name, pg in (("controller", ctl), ("camera", cam)):
         pg.on("pageerror", lambda e, n=name: errors.append(f"{n}: {e}"))
         pg.on("console", lambda m, n=name: errors.append(f"{n}: {m.text}") if m.type == "error" else None)
     ctl.goto(BASE); cam.goto(BASE)
-    check("home screen renders on both phones", ctl.is_visible("#btnController") and cam.is_visible("#btnCamera"))
+    check("home screen renders on both phones", ctl.is_visible("#btnShowRemote") and cam.is_visible("#btnShowCamera") and ctl.is_visible("#btnScanCode"))
     ctl.screenshot(path=str(SHOTS / "1-home.png"))
 
-    # ---- controller: offer QR, optically round-tripped
-    ctl.click("#btnController")
+    # =========== A. the REMOTE shows the code, the camera phone scans it with an ordinary QR app (= opens the link): ONE scan
+    ctl.click("#btnShowRemote")
     ctl.wait_for_function("Duo.offerUrl().length > 50", timeout=10000)
     offer_url = ctl.evaluate("Duo.offerUrl()")
-    modules = ctl.evaluate("(document.getElementById('offerQR').width / Math.max(1, Math.round(document.getElementById('offerQR').width / 1)))")  # sanity: canvas drawn
-    check("offer link is short enough for a comfortable QR", len(offer_url) < 330, len(offer_url))
-    ctl.screenshot(path=str(SHOTS / "2-controller-offer.png"))
+    key = ctl.evaluate("Duo.S.key")
+    check("offer link carries the relay key and is short enough for a comfortable QR", "~" + key in offer_url and len(offer_url) < 340, len(offer_url))
+    ctl.screenshot(path=str(SHOTS / "2-remote-shows-code.png"))
     img = qr_png(ctl, "#offerQR", "offer-qr.png")
     decoded = cam.evaluate(DECODE, img)
     check("offer QR (real screenshot) decodes to the exact link", decoded == offer_url, decoded)
 
-    # ---- camera: opens the link (what the phone's camera app does) -> becomes the camera, shows the answer QR
-    cam.goto(decoded)
-    cam.wait_for_function("Duo.answerCode().length > 50", timeout=15000)
-    check("camera phone shows its answer QR after opening the link", cam.is_visible("#camAnswer") and not cam.is_visible("#camScan"))
+    cam.goto(decoded)                                           # what a QR scanner app does: open the link. Nothing else is touched.
+    ctl.wait_for_function("Duo.S.screen === 'ctrlLive'", timeout=25000)
+    cam.wait_for_function("Duo.S.screen === 'camLive'", timeout=25000)
+    check("ONE scan: both phones reach the live screens with no second code", True)
+    check("the scanning phone took the opposite role (camera) and never showed an answer QR", cam.evaluate("Duo.S.role") == "camera" and cam.evaluate("document.getElementById('joinAnswer').hidden"))
     check("deep link was removed from the address bar", "#" not in cam.url)
-    cam.screenshot(path=str(SHOTS / "3-camera-answer.png"))
-    answer = cam.evaluate("Duo.answerCode()")
-    img = qr_png(cam, "#answerQR", "answer-qr.png")
-    scanned = ctl.evaluate(DECODE, img)
-    check("answer QR (real screenshot) decodes to the exact code", scanned == answer, scanned)
-
-    # ---- controller applies the scanned answer -> connected
-    ctl.evaluate("(t) => Duo.useAnswer(t)", scanned)
-    ctl.wait_for_function("Duo.S.screen === 'ctrlLive'", timeout=20000)
-    cam.wait_for_function("Duo.S.screen === 'camLive'", timeout=20000)
-    check("both phones reach the live screens", True)
+    posts = [m for m in relay_log() if m["path"].strip("/") and not m["path"].startswith("/__") and m["body"]]
+    check("exactly one message went through the relay, as text/plain (no CORS preflight)", len(posts) == 1 and posts[0]["ctype"].startswith("text/plain"), posts)
+    blob = json.dumps(relay_log())
+    check("the relay saw only ciphertext: no SDP, no candidates, no key, no IP address", all(x not in blob for x in ("candidate", "WD1", "ice-ufrag", key, "192.168", "127.0.0.1:")) and "duo-" in blob)
     ctl.wait_for_function("(() => { const v = document.getElementById('remoteVideo'); return v.videoWidth > 0 && v.currentTime > 0.3; })()", timeout=15000)
-    vw = ctl.evaluate("document.getElementById('remoteVideo').videoWidth")
-    check("controller shows the camera phone's live video", vw > 0, vw)
+    check("controller shows the camera phone's live video", ctl.evaluate("document.getElementById('remoteVideo').videoWidth") > 0)
     ctl.wait_for_function("document.getElementById('liveChip').textContent.includes(' ms')", timeout=10000)
     check("ping/pong latency shown", True)
     ctl.wait_for_function("!document.getElementById('zoomRow').hidden", timeout=5000)
@@ -115,17 +157,52 @@ with sync_playwright() as p:
     cam.wait_for_function("window.__applied.some(a => a.torch === true)", timeout=5000)
     check("torch command reaches the camera phone", True)
 
-    # ---- disconnect from the controller: the camera goes back to waiting; both can pair again
+    # ---- disconnect from the remote: the camera phone offers a fresh code by itself
     ctl.once("dialog", lambda d: d.accept())
     ctl.click("#btnDisconnect")
-    cam.wait_for_function("Duo.S.screen === 'camPair' && !document.getElementById('camScan').hidden", timeout=20000)
-    check("camera phone returns to 'waiting for a code' after the remote disconnects", True)
-    ctl.click("#btnController")
-    ctl.wait_for_function("Duo.offerUrl().length > 50", timeout=10000)
-    offer2 = ctl.evaluate("Duo.offerUrl()")
-    check("a fresh pairing code is produced for the second session", offer2 != offer_url)
+    cam.wait_for_function("Duo.S.screen === 'pair' && Duo.offerUrl().length > 50", timeout=20000)
+    check("camera phone shows a fresh code after the remote disconnects", cam.evaluate("Duo.S.role") == "camera")
+    cam_offer = cam.evaluate("Duo.offerUrl()")
 
-    # ---- the camera-side scanner loop on a live video of the controller's QR (the real camera would see the screen)
+    # =========== B. the CAMERA shows the code, the remote phone scans it: the roles come from the offer, not from a menu
+    ctl.goto(cam_offer)
+    ctl.wait_for_function("Duo.S.screen === 'ctrlLive'", timeout=25000)
+    cam.wait_for_function("Duo.S.screen === 'camLive'", timeout=25000)
+    check("ONE scan, camera shows the code: the scanning phone becomes the remote", ctl.evaluate("Duo.S.role") == "controller" and cam.evaluate("Duo.S.role") == "camera")
+    ctl.wait_for_function("(() => { const v = document.getElementById('remoteVideo'); return v.videoWidth > 0 && v.currentTime > 0.3; })()", timeout=15000)
+    check("remote shows live video in that direction too", True)
+    ctl.wait_for_function("!document.getElementById('zoomRow').hidden", timeout=5000)
+    ctl.evaluate("Duo.sendZoom(2)"); cam.wait_for_function("window.__applied.some(a => a.zoom === 2)", timeout=5000)
+    ctl.click("#btnSnap"); ctl.wait_for_function("Duo.S.photos.length === 3", timeout=30000)
+    check("controls and snapshots work in that direction too", True)
+
+    # =========== C. relay unreachable (no internet): the scanning phone falls back to showing a second code
+    ctl.once("dialog", lambda d: d.accept()); ctl.click("#btnDisconnect")
+    cam.wait_for_function("Duo.S.screen === 'pair'", timeout=20000)
+    relay_fail(True)
+    ctl.click("#btnShowRemote"); ctl.wait_for_function("Duo.offerUrl().length > 50", timeout=10000)
+    offer_c = ctl.evaluate("Duo.offerUrl()")
+    cam.goto(offer_c)
+    cam.wait_for_function("!document.getElementById('joinAnswer').hidden", timeout=20000)
+    check("with no relay the camera phone reveals its answer QR", "relay" in cam.inner_text("#joinStatus").lower())
+    cam.screenshot(path=str(SHOTS / "3-camera-fallback-answer.png"))
+    ctl.wait_for_function("document.getElementById('pairStatus').textContent.toLowerCase().includes('relay')", timeout=10000)
+    check("the remote tells the user the relay is unreachable and points to offline pairing", True)
+    answer = cam.evaluate("Duo.answerCode()")
+    scanned = ctl.evaluate(DECODE, qr_png(cam, "#answerQR", "answer-qr.png"))
+    check("answer QR (real screenshot) decodes to the exact code", scanned == answer, scanned)
+    ctl.evaluate("(t) => Duo.useAny(t)", scanned)
+    ctl.wait_for_function("Duo.S.screen === 'ctrlLive'", timeout=20000)
+    cam.wait_for_function("Duo.S.screen === 'camLive'", timeout=20000)
+    check("offline fallback: scanning the second code connects the phones", True)
+    relay_fail(False)
+    errors.clear()                                              # the 503s above are expected console noise
+
+    # =========== D. the in-page scanner loop reads the QR from a live video (the camera phone pointing at the remote's screen)
+    ctl.once("dialog", lambda d: d.accept()); ctl.click("#btnDisconnect")
+    cam.wait_for_function("Duo.S.screen === 'pair'", timeout=20000)
+    ctl.click("#btnShowRemote"); ctl.wait_for_function("Duo.offerUrl().length > 50", timeout=10000)
+    offer2 = ctl.evaluate("Duo.offerUrl()")
     found = cam.evaluate("""async (src) => {
         const img = new Image(); img.src = src; await img.decode();
         const c = document.createElement('canvas'); c.width = 1280; c.height = 720; const g = c.getContext('2d');
@@ -135,20 +212,23 @@ with sync_playwright() as p:
         return await new Promise(async (res) => { const s = await DuoPairing.startScanner(v, (t) => { s.stop(); clearInterval(draw); res(t); }); setTimeout(() => res(null), 8000); }); }""",
         qr_png(ctl, "#offerQR", "offer2-qr.png"))
     check("scanner loop reads the QR from a live video frame", found == offer2, found)
-    cam.evaluate("(t) => Duo.useOffer(t)", found)
-    cam.wait_for_function("Duo.answerCode().length > 50 && !document.getElementById('camAnswer').hidden", timeout=15000)
-    ctl.evaluate("(t) => Duo.useAnswer(t)", cam.evaluate("Duo.answerCode()"))
-    ctl.wait_for_function("Duo.S.screen === 'ctrlLive'", timeout=20000)
-    cam.wait_for_function("Duo.S.screen === 'camLive'", timeout=20000)
-    check("second pairing works (re-pair without reloading either page)", True)
+    cam.evaluate("(t) => Duo.useAny(t)", found)
+    ctl.wait_for_function("Duo.S.screen === 'ctrlLive'", timeout=25000)
+    cam.wait_for_function("Duo.S.screen === 'camLive'", timeout=25000)
+    check("pairing from the scanner result works (re-pair without reloading either page)", True)
 
     # ---- bad input is rejected politely
     ctl.evaluate("Duo.goHome()")
-    ctl.click("#btnController"); ctl.wait_for_function("Duo.offerUrl().length > 50")
+    ctl.click("#btnShowRemote"); ctl.wait_for_function("Duo.offerUrl().length > 50")
     ctl.evaluate("Duo.useAnswer('hello world')")
     check("garbage code gives an error message, not an exception", "not a pairing code" in ctl.inner_text("#toast"))
     ctl.evaluate("(t) => Duo.useAnswer(t)", ctl.evaluate("Duo.offerUrl()"))
-    check("pasting the offer where the answer belongs is explained", "remote" in ctl.inner_text("#toast"))
+    check("pasting a first code where an answer belongs is explained", "scan" in ctl.inner_text("#toast").lower())
+    ctl.evaluate("""async (k) => { await Duo.R.post(k, 'WD1a.AAAA'); return true; }""", ctl.evaluate("Duo.S.key"))
+    time.sleep(1)
+    check("a garbage message in the mailbox is ignored", ctl.evaluate("Duo.S.screen") == "pair" and ctl.evaluate("Duo.S.pc.signalingState") == "have-local-offer")
+    wrong = ctl.evaluate("""async (k) => { const other = Duo.R.newKey(); const sealed = await Duo.R.seal(other, 'secret'); return [await Duo.R.open(k, sealed), await Duo.R.open(other, sealed)]; }""", ctl.evaluate("Duo.S.key"))
+    check("a message sealed with another key does not decrypt", wrong == [None, "secret"], wrong)
 
     # ---- offline: the service worker serves the page without a network
     off_ctx = b.new_context(viewport=vp); off = off_ctx.new_page(); off.goto(BASE)
@@ -156,7 +236,7 @@ with sync_playwright() as p:
     off.evaluate("navigator.serviceWorker.ready.then(() => true)"); time.sleep(1.5)
     off.reload(); off.wait_for_function("!!navigator.serviceWorker.controller", timeout=10000)
     off_ctx.set_offline(True); off.reload()
-    check("page loads offline from the service worker", off.is_visible("#btnController") and off.evaluate("typeof DuoPairing") == "object" and off.evaluate("caches.keys()").__len__() >= 1)
+    check("page loads offline from the service worker", off.is_visible("#btnShowRemote") and off.evaluate("typeof DuoPairing") == "object" and off.evaluate("caches.keys()").__len__() >= 1)
     off.close()
 
     # ---- the main app's service worker and this page's must not delete each other's caches

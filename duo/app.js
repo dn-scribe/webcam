@@ -1,6 +1,8 @@
 'use strict';
 /* Phone <-> phone camera: one phone is the CAMERA, the other the CONTROLLER (live view, snapshots, zoom).
- * Pairing = two QR codes (see pairing.js); after that everything runs phone-to-phone over WebRTC on the LAN.
+ * Pairing = ONE scan: the phone that shows the QR code (as camera or as remote) is the offerer; the phone that scans it answers
+ * through an encrypted relay mailbox (relay.js), or, offline, by showing a second QR code (see pairing.js). After that everything
+ * runs phone-to-phone over WebRTC on the LAN.
  *
  * Data channel "ctl" (JSON text + binary photo chunks):
  *   controller -> camera: hello | snap {id, q:'max'|'fast'} | set {zoom|torch|facing} | ping {ts}
@@ -10,7 +12,8 @@
 (() => {
   const $ = (s) => document.querySelector(s);
   const P = window.DuoPairing;
-  const SCREENS = ['home', 'ctrlPair', 'camPair', 'ctrlLive', 'camLive'];
+  const SCREENS = ['home', 'pair', 'join', 'ctrlLive', 'camLive'];
+  const R = window.DuoRelay;
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
 
@@ -18,7 +21,7 @@
     screen: 'home', role: null,
     pc: null, dc: null,                       // the peer connection / data channel of the current pairing
     stream: null, track: null, canFlip: false, facing: 'environment',   // camera role
-    scanner: null, scanStream: null, offerUrl: '', answerCode: '',
+    scanner: null, scanStream: null, offerUrl: '', answerCode: '', key: '', rl: null,
     caps: {}, state: {}, quality: 'max', pingT: null, lastPong: 0, rtt: 0,
     incoming: null, snapWait: null, wake: null, photos: [],
   };
@@ -51,6 +54,7 @@
   function closeLink() {
     clearInterval(S.pingT); S.pingT = null;
     for (const c of [S.dc, S.pc]) { try { if (c) { c.onclose = null; c.onopen = null; c.onmessage = null; if ('onconnectionstatechange' in c) c.onconnectionstatechange = null; c.close(); } } catch (e) { /* ignore */ } }
+    if (S.rl) { S.rl.close(); S.rl = null; }
     S.pc = S.dc = null; S.incoming = null; S.snapWait = null; S.caps = {}; S.state = {};
     $('#remoteVideo').srcObject = null;
   }
@@ -65,43 +69,141 @@
   const send = (m) => { try { if (S.dc && S.dc.readyState === 'open') { S.dc.send(JSON.stringify(m)); return true; } } catch (e) { /* closed */ } return false; };
   const bufferedLow = (dc) => new Promise((r) => { const t = setTimeout(r, 200); dc.addEventListener('bufferedamountlow', () => { clearTimeout(t); r(); }, { once: true }); });
 
-  // ================================================================== CONTROLLER
-  async function startController() {
-    closeLink(); stopScanOverlay(); S.role = 'controller'; S.offerUrl = ''; show('ctrlPair');
-    status('#ctrlStatus', 'Preparing the code…');
+  // ================================================================== PAIRING
+  const pairUrl = (code, key) => `${location.origin}${location.pathname}#${code}~${key}`;
+  const linked = () => { stopScanOverlay(); if (S.rl) { S.rl.close(); S.rl = null; } };
+  const camErr = (e) => (e && e.name === 'NotAllowedError' ? 'Cannot use the camera: permission denied. Allow the camera for this page and try again.' : 'Cannot use the camera: ' + (e && e.message));
+
+  /** This phone SHOWS the QR code; `role` is what this phone will be ('camera' | 'controller'). */
+  async function startShow(role) {
+    closeLink(); stopScanOverlay(); S.role = role; S.offerUrl = ''; S.answerCode = ''; S.key = '';
+    show('pair');
+    $('#pairTitle').textContent = role === 'camera' ? 'Camera: connect to the remote' : 'Remote: connect to the camera phone';
+    $('#pairOffline').open = false;
+    status('#pairStatus', role === 'camera' ? 'Starting the camera…' : 'Preparing the code…');
     try {
-      const o = await P.createOffer();
-      S.pc = o.pc; S.dc = o.dc;
-      S.offerUrl = `${location.origin}${location.pathname}#${o.code}`;
+      if (role === 'camera') { try { await ensureCamera(); } catch (e) { return status('#pairStatus', camErr(e), true); } }
+      const o = await P.createOffer(role, S.track);
+      if (S.role !== role || S.screen !== 'pair') { try { o.pc.close(); } catch (e) { /* ignore */ } return; }   // the user went back meanwhile
+      S.pc = o.pc; S.dc = o.dc; S.key = R.newKey();
+      S.offerUrl = pairUrl(o.code, S.key);
       P.drawQR($('#offerQR'), S.offerUrl, Math.min(innerWidth - 64, 380));
-      wireController(o.pc, o.dc);
-      status('#ctrlStatus', 'Waiting for the camera phone…');
-    } catch (e) { status('#ctrlStatus', 'Could not create the code: ' + e.message, true); }
+      wirePc(role, o.pc); wireDc(role, o.dc);
+      status('#pairStatus', 'Waiting for the other phone to scan…');
+      const pc = o.pc, key = S.key;
+      R.listen(key, (text) => applyAnswer(text, pc), (st) => {
+        if (S.pc !== pc || S.screen !== 'pair') return;
+        if (st === 'error') { status('#pairStatus', 'Cannot reach the relay (no internet?). Use “Pair offline” below.', true); }
+        else if (st === 'open') status('#pairStatus', 'Waiting for the other phone to scan…');
+      }).then((l) => { if (S.pc === pc) S.rl = l; else l.close(); });
+    } catch (e) { status('#pairStatus', 'Could not create the code: ' + e.message, true); }
   }
 
-  function wireController(pc, dc) {
-    dc.binaryType = 'arraybuffer';
-    pc.ontrack = (e) => { $('#remoteVideo').srcObject = e.streams[0] || new MediaStream([e.track]); };
+  /** An answer arrived (from the relay, or scanned / pasted). */
+  async function applyAnswer(text, pc) {
+    if (S.pc !== pc || pc.signalingState !== 'have-local-offer') return false;
+    try { await P.acceptAnswer(pc, text); } catch (e) { status('#pairStatus', 'Could not use that answer: ' + e.message, true); return false; }
+    status('#pairStatus', 'Connecting…');
+    setTimeout(() => { if (S.pc === pc && S.screen === 'pair') status('#pairStatus', 'Not connected yet. Are both phones on the same Wi-Fi/hotspot (and is “client isolation” off)? You can start over with Back.', true); }, 25000);
+    return true;
+  }
+
+  /** Offline path / pasted text on the phone that SHOWS a code: apply the other phone's answer code. */
+  async function useAnswer(text) {
+    const parsed = P.parse(text);
+    if (!parsed) return toast('That is not a pairing code', true);
+    if (parsed.kind !== 'a') return toast('That is a code to scan with the other phone: show it there, then scan the code that comes back', true);
+    if (!S.pc || S.pc.signalingState !== 'have-local-offer') return toast('This code belongs to an older pairing: start again', true);
+    stopScanOverlay();
+    return applyAnswer(text, S.pc);
+  }
+
+  /** This phone SCANNED (or was given) the other phone's code: take the opposite role and answer. */
+  async function startJoin(text) {
+    const o = P.parse(text);
+    if (!o) return toast('That is not a pairing code', true);
+    if (o.kind !== 'o') return toast('That is an answer code: it belongs to the phone that is showing the first code', true);
+    closeLink(); stopScanOverlay();
+    const role = P.offerRole(o.sdp) === 'controller' ? 'camera' : 'controller', key = P.keyOf(text);
+    S.role = role; S.key = ''; S.offerUrl = ''; S.answerCode = '';
+    show('join'); $('#joinAnswer').hidden = true; $('#joinView').hidden = role !== 'camera';
+    $('#joinTitle').textContent = role === 'camera' ? 'Camera: connecting…' : 'Remote: connecting…';
+    status('#joinStatus', role === 'camera' ? 'Starting the camera…' : 'Connecting…');
+    if (role === 'controller') releaseCamera();
+    try {
+      if (role === 'camera') { try { await ensureCamera(); } catch (e) { return status('#joinStatus', camErr(e), true); } }
+      if (S.screen !== 'join') return;                                  // the user went back while the camera was starting
+      const a = await P.createAnswer(text, S.track, { onChannel: (dc) => wireDc(role, dc), onTrack: setRemoteVideo });
+      if (S.screen !== 'join' || S.role !== role) { try { a.pc.close(); } catch (e) { /* ignore */ } return; }
+      const pc = a.pc; S.pc = pc; S.answerCode = a.code; S.key = key; wirePc(role, pc);
+      P.drawQR($('#answerQR'), a.code, Math.min(innerWidth - 64, 380));
+      const reveal = (msg) => { if (S.pc !== pc || S.screen !== 'join') return; $('#joinAnswer').hidden = false; status('#joinStatus', msg, true); };
+      if (!key) return reveal('This code has no automatic reply. Show the code below to the other phone:');
+      try { await R.post(key, a.code); }
+      catch (e) { return reveal('Could not reach the relay (no internet?). Show the code below to the other phone instead:'); }
+      status('#joinStatus', 'Answer sent — connecting…');
+      setTimeout(() => reveal('Not connected yet. Same Wi-Fi/hotspot? If it stays like this, show the code below to the other phone:'), 12000);
+    } catch (e) {
+      status('#joinStatus', 'Could not use that code: ' + e.message, true);
+      if (S.pc) { try { S.pc.close(); } catch (x) { /* ignore */ } S.pc = null; }
+    }
+  }
+
+  /** Any pasted/scanned text: an offer -> join; an answer -> apply it here. */
+  function useAny(text) {
+    const p = P.parse(text);
+    if (!p) return toast('That is not a pairing code', true);
+    return p.kind === 'o' ? startJoin(text) : useAnswer(text);
+  }
+
+  // ---- in-app QR scanner (the other phone can also just use its camera app)
+  async function startScan() {
+    $('#scanMsg').textContent = 'Point at the QR code on the other phone';
+    $('#scanOverlay').hidden = false;
+    try {
+      const own = S.stream && S.track && S.track.readyState === 'live';
+      const stream = own ? S.stream : (S.scanStream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } } }));
+      const v = $('#scanVideo'); v.srcObject = stream; await v.play().catch(() => {});
+      S.scanner = await P.startScanner(v, (text) => { if (P.parse(text)) useAny(text); else $('#scanMsg').textContent = 'That is not a pairing code — keep looking for the other phone’s code'; });
+    } catch (e) {
+      stopScanOverlay(); toast('Cannot use the camera to scan (' + (e.name || e.message) + '). Paste the code instead.', true);
+      (S.screen === 'pair' ? $('#pairOffline') : $('#homePaste').closest('details')).open = true;
+    }
+  }
+
+  // ================================================================== CONTROLLER (remote) wiring
+  const setRemoteVideo = (e) => { $('#remoteVideo').srcObject = e.streams[0] || new MediaStream([e.track]); };
+
+  function wirePc(role, pc) {
+    let dropT;
+    const lost = role === 'controller' ? ctrlLost : camLost;
+    if (role === 'controller') pc.ontrack = setRemoteVideo;
+    pc.onconnectionstatechange = () => {
+      const st = pc.connectionState;
+      if (S.pc !== pc) return;
+      if (st === 'failed' || st === 'closed') lost('Connection lost');
+      else if (st === 'disconnected') { if (role === 'controller') setChip('reconnecting…', 'bad'); clearTimeout(dropT); dropT = setTimeout(() => pc.connectionState === 'disconnected' && lost('Connection lost'), 8000); }
+      else if (st === 'connected' && role === 'controller') setChip('live', 'ok');
+    };
+  }
+  function wireDc(role, dc) { return role === 'controller' ? wireController(dc) : wireCamera(dc); }
+
+  function wireController(dc) {
+    S.dc = dc; dc.binaryType = 'arraybuffer';
     dc.onopen = () => {
-      stopScanOverlay(); show('ctrlLive'); setChip('live', 'ok');
-      S.lastPong = Date.now(); S.pingT = setInterval(ctrlPing, 2000);
+      linked(); show('ctrlLive'); setChip('live', 'ok');
+      S.lastPong = Date.now(); clearInterval(S.pingT); S.pingT = setInterval(ctrlPing, 2000);
       send({ t: 'hello' }); toast('Connected');
     };
     dc.onmessage = (ev) => onCtrlMessage(ev.data);
-    dc.onclose = () => { if (S.pc === pc) ctrlLost('The camera phone disconnected'); };
-    let dropT;
-    pc.onconnectionstatechange = () => {
-      const st = pc.connectionState;
-      if (st === 'failed' || st === 'closed') ctrlLost('Connection lost');
-      else if (st === 'disconnected') { setChip('reconnecting…', 'bad'); clearTimeout(dropT); dropT = setTimeout(() => pc.connectionState === 'disconnected' && ctrlLost('Connection lost'), 8000); }
-      else if (st === 'connected') setChip('live', 'ok');
-    };
+    dc.onclose = () => { if (S.dc === dc) ctrlLost('The camera phone disconnected'); };
+    if (dc.readyState === 'open') dc.onopen();
   }
 
   function ctrlLost(msg) {
     if (S.role !== 'controller' || !S.pc) return;
     toast(msg + ' — pair again', true);
-    startController();
+    startShow('controller');
   }
   function ctrlPing() {
     send({ t: 'ping', ts: Date.now() });
@@ -110,30 +212,6 @@
     else if (idle > 6000) setChip('weak connection', 'bad');
   }
   function setChip(text, cls) { const c = $('#liveChip'); c.textContent = (cls === 'ok' ? '● ' : '') + text; c.className = 'chip ' + (cls || ''); }
-
-  async function useAnswer(text) {
-    const parsed = P.parse(text);
-    if (!parsed) return toast('That is not a pairing code', true);
-    if (parsed.kind !== 'a') return toast('That is the remote’s own code: show it to the camera phone instead', true);
-    if (S.role !== 'controller' || !S.pc || S.pc.signalingState !== 'have-local-offer') return toast('This code belongs to an older pairing: start again', true);
-    stopScanOverlay(); status('#ctrlStatus', 'Connecting…');
-    try { await P.acceptAnswer(S.pc, text); } catch (e) { return status('#ctrlStatus', 'Could not use that code: ' + e.message, true); }
-    const pc = S.pc;
-    setTimeout(() => { if (S.pc === pc && S.screen === 'ctrlPair') status('#ctrlStatus', 'Not connected yet. Are both phones on the same Wi-Fi/hotspot (and is "client isolation" off)? You can start over with Back.', true); }, 12000);
-  }
-
-  async function startScanAnswer() {
-    $('#scanMsg').textContent = 'Point at the QR code on the camera phone';
-    $('#scanOverlay').hidden = false;
-    try {
-      S.scanStream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } } });
-      const v = $('#scanVideo'); v.srcObject = S.scanStream; await v.play().catch(() => {});
-      S.scanner = await P.startScanner(v, (text) => { if (P.parse(text)) useAnswer(text); else $('#scanMsg').textContent = 'That is not a pairing code — keep looking for the camera phone’s code'; });
-    } catch (e) {
-      stopScanOverlay(); toast('Cannot use the camera to scan (' + (e.name || e.message) + '). Paste the code instead.', true);
-      $('#ctrlPair details').open = true;
-    }
-  }
 
   // ---- controller: messages from the camera phone
   function onCtrlMessage(data) {
@@ -220,68 +298,20 @@
     return S.track;
   }
 
-  async function startCamera(offerText) {
-    closeLink(); stopScanOverlay(); S.role = 'camera'; S.answerCode = ''; show('camPair'); camPairUI('scan');
-    status('#camStatus', 'Starting the camera…');
-    try { await ensureCamera(); }
-    catch (e) { status('#camStatus', 'Cannot use the camera: ' + (e.name === 'NotAllowedError' ? 'permission denied. Allow the camera for this page and try again.' : e.message), true); return; }
-    if (offerText) return useOffer(offerText);
-    await startCamScanner();
-    status('#camStatus', 'Waiting for the remote phone’s code…');
-  }
-  function camPairUI(mode) { $('#camScan').hidden = mode !== 'scan'; $('#camAnswer').hidden = mode !== 'answer'; }
-
-  async function startCamScanner() {
-    stopScanner();
-    try { S.scanner = await P.startScanner($('#camPreview'), (text) => { if (P.parse(text)) useOffer(text); }); }
-    catch (e) { toast('Cannot scan here (' + e.message + '). Paste the code instead.', true); $('#camScan details').open = true; }
-  }
-
-  async function useOffer(text) {
-    const parsed = P.parse(text);
-    if (!parsed) return toast('That is not a pairing code', true);
-    if (parsed.kind !== 'o') return toast('That is a camera-phone code: show it to the remote instead', true);
-    if (S.role !== 'camera') S.role = 'camera';
-    if (S.pc) return;                                   // already answering one
-    stopScanner(); status('#camStatus', 'Connecting…');
-    try {
-      if (!S.track || S.track.readyState !== 'live') await ensureCamera();
-      const a = await P.createAnswer(text, S.track, (dc) => wireCamera(dc));
-      S.pc = a.pc; S.answerCode = a.code; wireCamPc(a.pc);
-      P.drawQR($('#answerQR'), a.code, Math.min(innerWidth - 64, 380));
-      camPairUI('answer'); status('#camStatus', 'Waiting for the remote phone to scan this…');
-      const pc = a.pc;
-      setTimeout(() => { if (S.pc === pc && S.screen === 'camPair') status('#camStatus', 'Not connected yet. Same Wi-Fi/hotspot? If the remote cannot scan this, press Copy code and paste it there.', true); }, 25000);
-    } catch (e) {
-      status('#camStatus', 'Could not use that code: ' + e.message, true);
-      if (S.pc) { try { S.pc.close(); } catch (x) { /* ignore */ } S.pc = null; }
-      camPairUI('scan'); startCamScanner();
-    }
-  }
-
-  function wireCamPc(pc) {
-    let dropT;
-    pc.onconnectionstatechange = () => {
-      const st = pc.connectionState;
-      if (st === 'failed' || st === 'closed') camLost('Connection lost');
-      else if (st === 'disconnected') { clearTimeout(dropT); dropT = setTimeout(() => pc.connectionState === 'disconnected' && camLost('Connection lost'), 8000); }
-    };
-  }
-
   function wireCamera(dc) {
     S.dc = dc; dc.binaryType = 'arraybuffer'; dc.bufferedAmountLowThreshold = 256 * 1024;
-    dc.onopen = () => { show('camLive'); status('#camStatus', ''); setLiveStatus('● Streaming to the remote phone'); toast('Connected'); };
+    dc.onopen = () => { linked(); show('camLive'); setLiveStatus('● Streaming to the remote phone'); toast('Connected'); };
     dc.onmessage = (ev) => onCamMessage(ev.data);
-    dc.onclose = () => camLost('The remote phone disconnected');
+    dc.onclose = () => { if (S.dc === dc) camLost('The remote phone disconnected'); };
     if (dc.readyState === 'open') dc.onopen();
   }
   function setLiveStatus(t) { $('#camLiveStatus').innerHTML = ''; const d = document.createElement('span'); d.className = 'dot-ok'; d.textContent = '● '; $('#camLiveStatus').append(d, t.replace(/^● /, '')); }
 
   function camLost(msg) {
     if (S.role !== 'camera' || !S.pc) return;
-    closeLink(); S.answerCode = ''; $('#dim').hidden = true;
-    toast(msg + ' — waiting for a new pairing', true);
-    show('camPair'); camPairUI('scan'); status('#camStatus', 'Waiting for the remote phone’s code…'); startCamScanner();
+    $('#dim').hidden = true;
+    toast(msg + ' — pair again', true);
+    startShow('camera');
   }
 
   // ---- camera: commands from the controller
@@ -382,13 +412,15 @@
   }
 
   // ================================================================== wiring
-  function fragmentCode() { const m = /^#?(WD1[oa]\.[A-Za-z0-9_-]+)/.exec(location.hash); return m && m[1]; }
+  function fragmentCode() { const m = /^#?(WD1[oa]\.[A-Za-z0-9_-]+(?:~[A-Za-z0-9_-]{22})?)/.exec(location.hash); return m && m[1]; }
 
   function init() {
     $('#ver').textContent = 'v' + (self.APP_VERSION || '?') + (self.APP_BUILD && self.APP_BUILD !== 'dev' ? '+' + self.APP_BUILD : '');
     document.querySelectorAll('[data-go]').forEach((b) => (b.onclick = goHome));
-    $('#btnController').onclick = startController;
-    $('#btnCamera').onclick = () => startCamera();
+    $('#btnShowCamera').onclick = () => startShow('camera');
+    $('#btnShowRemote').onclick = () => startShow('controller');
+    $('#btnScanCode').onclick = startScan;
+    $('#btnUseHomePaste').onclick = () => useAny($('#homePaste').value);
     $('#btnPhotos').onclick = () => ($('#gallery').hidden = false);
     $('#btnGallery').onclick = () => ($('#gallery').hidden = false);
     $('#btnGalleryClose').onclick = () => ($('#gallery').hidden = true);
@@ -398,12 +430,11 @@
     $('#lbShare').onclick = () => lbPhoto && shareFile(lbPhoto);
     $('#lbDelete').onclick = async () => { if (lbPhoto && confirm('Delete this photo?')) { await deletePhoto(lbPhoto); $('#lightbox').hidden = true; } };
 
-    $('#btnScanAnswer').onclick = startScanAnswer;
+    $('#btnScanAnswer').onclick = startScan;
     $('#btnScanCancel').onclick = stopScanOverlay;
     $('#btnUseAnswer').onclick = () => useAnswer($('#answerPaste').value);
-    $('#btnUseOffer').onclick = () => useOffer($('#offerPaste').value);
     $('#btnCopyOffer').onclick = () => navigator.clipboard.writeText(S.offerUrl).then(() => toast('Link copied'), () => toast('Could not copy', true));
-    $('#btnShareOffer').onclick = () => (navigator.share ? navigator.share({ url: S.offerUrl, title: 'Pair with my phone' }).catch(() => {}) : navigator.clipboard.writeText(S.offerUrl).then(() => toast('Link copied')));
+    $('#btnShareOffer').onclick = () => (navigator.share ? navigator.share({ url: S.offerUrl, title: 'Connect to my phone' }).catch(() => {}) : navigator.clipboard.writeText(S.offerUrl).then(() => toast('Link copied')));
     $('#btnCopyAnswer').onclick = () => navigator.clipboard.writeText(S.answerCode).then(() => toast('Code copied'), () => toast('Could not copy', true));
 
     $('#btnSnap').onclick = snap;
@@ -424,13 +455,13 @@
     loadPhotos();
     registerSW();
 
-    // opened from the controller's QR code with the offer in the link: become the camera right away
+    // opened from the other phone's QR code (the offer is in the link): answer it right away
     // (also when the page is already open and only the #fragment changes, e.g. a link opened in the same tab / installed app)
     const fromFragment = () => {
       const code = fragmentCode(); if (!code) return;
       history.replaceState(null, '', location.pathname + location.search);
-      if (code.startsWith('WD1o.')) startCamera(code);
-      else toast('That is the camera phone’s code. On the remote press “Scan the camera phone’s code” instead of opening it.', true);
+      if (code.startsWith('WD1o.')) startJoin(code);
+      else toast('That is an answer code: scan it from the phone that shows the first code (Pair offline › Scan).', true);
     };
     addEventListener('hashchange', fromFragment);
     fromFragment();
@@ -445,7 +476,7 @@
     } catch (e) { /* no SW (file://, private mode): the page still works online */ }
   }
 
-  window.Duo = { S, P, show, startController, startCamera, useAnswer, useOffer, snap, sendZoom, goHome,
+  window.Duo = { S, P, R, show, startShow, startJoin, startScan, useAnswer, useAny, snap, sendZoom, goHome,
     offerUrl: () => S.offerUrl, answerCode: () => S.answerCode };
   init();
 })();

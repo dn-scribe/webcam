@@ -16,65 +16,59 @@
 <section id="home" class="screen scroll">
   <div class="wrap">
     <h1>📱 ⇄ 📷 Phone camera</h1>
-    <p class="lead">Use a second phone as a remote-controlled camera. Same Wi-Fi or hotspot — no account, no server, no app to install. Video and photos go straight from phone to phone.</p>
-    <button id="btnController" class="primary">📱 Control<small>this phone is the remote</small></button>
-    <button id="btnCamera" class="primary alt">📷 Camera<small>this phone is the camera</small></button>
+    <p class="lead">Use a second phone as a remote-controlled camera. Same Wi-Fi or hotspot — no account, no app to install. Video and photos go straight from phone to phone.</p>
+    <button id="btnShowCamera" class="primary alt">📷 This phone is the camera<small>shows a QR code for the other phone to scan</small></button>
+    <button id="btnShowRemote" class="primary">📱 This phone is the remote<small>shows a QR code for the camera phone to scan</small></button>
+    <button id="btnScanCode" class="ghost">📷 Scan a code from the other phone</button>
     <button id="btnPhotos" class="ghost">🖼 Photos <span id="photoCount"></span></button>
     <details open>
-      <summary>How to connect</summary>
+      <summary>How to connect (one scan)</summary>
       <ol class="steps-list">
         <li>Put both phones on the same network: turn on the hotspot on one, join it with the other (or use any Wi-Fi).</li>
-        <li>Open this page on both. On the phone you will hold, press <b>Control</b>: a QR code appears.</li>
-        <li>On the other phone scan that code with its normal camera app (or press <b>Camera</b> and show the code to it). The page opens and allows its camera.</li>
-        <li>The camera phone now shows a QR code: on the controlling phone press <b>Scan</b> and point it at that. Done.</li>
+        <li>On the first phone open this page and press what it is going to be (<b>camera</b> or <b>remote</b>). A QR code appears.</li>
+        <li>On the second phone scan it with <b>any QR scanner or its camera app</b>. The page opens and connects by itself — nothing to scan back.</li>
       </ol>
-      <p class="hint">Needs internet once to load the page (then <b>Install</b> it to use it offline, e.g. on a hotspot without data). The camera phone must stay on with this page open: if it locks the screen the video stops.</p>
+      <p class="hint">The second phone's answer travels once through a public relay, <b>encrypted</b> (the key is only in the QR code), so both phones need internet at that moment: a hotspot phone's mobile data is enough. No internet? The page falls back to a second QR code that you scan back, and everything else stays on your own network. Needs internet once to load the page (then <b>Install</b> it). The camera phone must stay on with this page open: if it locks the screen the camera stops.</p>
+    </details>
+    <details>
+      <summary>Have a code or link as text? Paste it</summary>
+      <textarea id="homePaste" rows="3" placeholder="https://…#WD1o.… or WD1o.…" autocapitalize="off" autocomplete="off" spellcheck="false"></textarea>
+      <button id="btnUseHomePaste">Connect</button>
     </details>
     <p class="foot"><span id="ver"></span> · <button id="btnInstall" class="link" hidden>Install</button> <a href="../">Full webcam app</a> · <a href="https://github.com/dn-scribe/webcam">GitHub</a></p>
   </div>
 </section>
 
-<!-- ============ controller: pairing ============ -->
-<section id="ctrlPair" class="screen scroll" hidden>
-  <header class="bar"><button class="back" data-go="home">‹ Back</button><b>Remote: connect to the camera phone</b></header>
+<!-- ============ show a code (this phone offers) ============ -->
+<section id="pair" class="screen scroll" hidden>
+  <header class="bar"><button class="back" data-go="home">‹ Back</button><b id="pairTitle">Connect</b></header>
   <div class="wrap">
-    <div class="step">
-      <h2><span>1</span> Show this to the camera phone</h2>
-      <p class="hint">On the camera phone open its camera app and scan this code. Turn the screen brightness up.</p>
-      <div class="qrbox"><canvas id="offerQR"></canvas></div>
-      <div class="row"><button id="btnCopyOffer">Copy link</button><button id="btnShareOffer">Share link</button></div>
-    </div>
-    <div class="step">
-      <h2><span>2</span> Scan the code it shows back</h2>
-      <button id="btnScanAnswer" class="primary">📷 Scan the camera phone's code</button>
-      <details><summary>Can't scan? Paste the code instead</summary>
-        <textarea id="answerPaste" rows="3" placeholder="WD1a.…" autocapitalize="off" autocomplete="off" spellcheck="false"></textarea>
-        <button id="btnUseAnswer">Connect</button>
-      </details>
-    </div>
-    <p id="ctrlStatus" class="status"></p>
+    <h2 id="pairHead">Scan this with the other phone</h2>
+    <p class="hint">Use <b>any QR scanner</b> or its camera app. Turn the screen brightness up. The other phone connects by itself.</p>
+    <div class="qrbox"><canvas id="offerQR"></canvas></div>
+    <div class="row"><button id="btnCopyOffer">Copy link</button><button id="btnShareOffer">Share link</button></div>
+    <p id="pairStatus" class="status"></p>
+    <details id="pairOffline"><summary>No internet, or it does not connect? Pair offline</summary>
+      <p class="hint">Let the other phone open the link first. It will then show its own code: scan that here.</p>
+      <button id="btnScanAnswer" class="primary">📷 Scan the other phone's code</button>
+      <textarea id="answerPaste" rows="3" placeholder="WD1a.…" autocapitalize="off" autocomplete="off" spellcheck="false"></textarea>
+      <button id="btnUseAnswer">Connect with pasted code</button>
+    </details>
   </div>
 </section>
 
-<!-- ============ camera: pairing ============ -->
-<section id="camPair" class="screen scroll" hidden>
-  <header class="bar"><button class="back" data-go="home">‹ Back</button><b>Camera: connect to the remote</b></header>
+<!-- ============ scanned a code (this phone answers) ============ -->
+<section id="join" class="screen scroll" hidden>
+  <header class="bar"><button class="back" data-go="home">‹ Back</button><b id="joinTitle">Connecting…</b></header>
   <div class="wrap">
-    <div id="camScan">
-      <div class="view small"><video id="camPreview" playsinline muted autoplay></video><div class="reticle"></div></div>
-      <p class="hint">Show the code on the <b>remote</b> phone to this camera. (Or scan it with this phone's camera app.)</p>
-      <details><summary>Can't scan? Paste the remote's code</summary>
-        <textarea id="offerPaste" rows="3" placeholder="WD1o.… or the link" autocapitalize="off" autocomplete="off" spellcheck="false"></textarea>
-        <button id="btnUseOffer">Use code</button>
-      </details>
-    </div>
-    <div id="camAnswer" hidden>
-      <h2>Now show this to the remote phone</h2>
-      <p class="hint">On the remote press <b>Scan the camera phone's code</b> and point it at this screen. Brightness up.</p>
+    <div class="view small" id="joinView"><video id="camPreview" playsinline muted autoplay></video></div>
+    <p id="joinStatus" class="status"></p>
+    <div id="joinAnswer" hidden>
+      <h2>Show this to the other phone</h2>
+      <p class="hint">The automatic way did not work. On the other phone open <b>Pair offline</b> and press <b>Scan the other phone's code</b>, then point it here.</p>
       <div class="qrbox"><canvas id="answerQR"></canvas></div>
       <div class="row"><button id="btnCopyAnswer">Copy code</button></div>
     </div>
-    <p id="camStatus" class="status"></p>
   </div>
 </section>
 
@@ -110,7 +104,7 @@
 <div id="scanOverlay" class="overlay" hidden>
   <video id="scanVideo" playsinline muted autoplay></video>
   <div class="reticle big"></div>
-  <p id="scanMsg" class="scanmsg">Point at the QR code on the camera phone</p>
+  <p id="scanMsg" class="scanmsg">Point at the QR code on the other phone</p>
   <button id="btnScanCancel" class="ghost">Cancel</button>
 </div>
 
@@ -132,6 +126,7 @@
 <script src="vendor/fflate.js"></script>
 <script src="vendor/qrcode.js"></script>
 <script src="pairing.js"></script>
+<script src="relay.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
