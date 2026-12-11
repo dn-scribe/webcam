@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0d10">
+<title>Phone ⇄ Phone camera</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="../icons/icon-192.png">
+<link rel="apple-touch-icon" href="../icons/icon-192.png">
+<link rel="stylesheet" href="duo.css">
+</head>
+<body>
+
+<!-- ============ home ============ -->
+<section id="home" class="screen scroll">
+  <div class="wrap">
+    <h1>📱 ⇄ 📷 Phone camera</h1>
+    <p class="lead">Use a second phone as a remote-controlled camera. Same Wi-Fi or hotspot — no account, no server, no app to install. Video and photos go straight from phone to phone.</p>
+    <button id="btnController" class="primary">📱 Control<small>this phone is the remote</small></button>
+    <button id="btnCamera" class="primary alt">📷 Camera<small>this phone is the camera</small></button>
+    <button id="btnPhotos" class="ghost">🖼 Photos <span id="photoCount"></span></button>
+    <details open>
+      <summary>How to connect</summary>
+      <ol class="steps-list">
+        <li>Put both phones on the same network: turn on the hotspot on one, join it with the other (or use any Wi-Fi).</li>
+        <li>Open this page on both. On the phone you will hold, press <b>Control</b>: a QR code appears.</li>
+        <li>On the other phone scan that code with its normal camera app (or press <b>Camera</b> and show the code to it). The page opens and allows its camera.</li>
+        <li>The camera phone now shows a QR code: on the controlling phone press <b>Scan</b> and point it at that. Done.</li>
+      </ol>
+      <p class="hint">Needs internet once to load the page (then <b>Install</b> it to use it offline, e.g. on a hotspot without data). The camera phone must stay on with this page open: if it locks the screen the video stops.</p>
+    </details>
+    <p class="foot"><span id="ver"></span> · <button id="btnInstall" class="link" hidden>Install</button> <a href="../">Full webcam app</a> · <a href="https://github.com/dn-scribe/webcam">GitHub</a></p>
+  </div>
+</section>
+
+<!-- ============ controller: pairing ============ -->
+<section id="ctrlPair" class="screen scroll" hidden>
+  <header class="bar"><button class="back" data-go="home">‹ Back</button><b>Remote: connect to the camera phone</b></header>
+  <div class="wrap">
+    <div class="step">
+      <h2><span>1</span> Show this to the camera phone</h2>
+      <p class="hint">On the camera phone open its camera app and scan this code. Turn the screen brightness up.</p>
+      <div class="qrbox"><canvas id="offerQR"></canvas></div>
+      <div class="row"><button id="btnCopyOffer">Copy link</button><button id="btnShareOffer">Share link</button></div>
+    </div>
+    <div class="step">
+      <h2><span>2</span> Scan the code it shows back</h2>
+      <button id="btnScanAnswer" class="primary">📷 Scan the camera phone's code</button>
+      <details><summary>Can't scan? Paste the code instead</summary>
+        <textarea id="answerPaste" rows="3" placeholder="WD1a.…" autocapitalize="off" autocomplete="off" spellcheck="false"></textarea>
+        <button id="btnUseAnswer">Connect</button>
+      </details>
+    </div>
+    <p id="ctrlStatus" class="status"></p>
+  </div>
+</section>
+
+<!-- ============ camera: pairing ============ -->
+<section id="camPair" class="screen scroll" hidden>
+  <header class="bar"><button class="back" data-go="home">‹ Back</button><b>Camera: connect to the remote</b></header>
+  <div class="wrap">
+    <div id="camScan">
+      <div class="view small"><video id="camPreview" playsinline muted autoplay></video><div class="reticle"></div></div>
+      <p class="hint">Show the code on the <b>remote</b> phone to this camera. (Or scan it with this phone's camera app.)</p>
+      <details><summary>Can't scan? Paste the remote's code</summary>
+        <textarea id="offerPaste" rows="3" placeholder="WD1o.… or the link" autocapitalize="off" autocomplete="off" spellcheck="false"></textarea>
+        <button id="btnUseOffer">Use code</button>
+      </details>
+    </div>
+    <div id="camAnswer" hidden>
+      <h2>Now show this to the remote phone</h2>
+      <p class="hint">On the remote press <b>Scan the camera phone's code</b> and point it at this screen. Brightness up.</p>
+      <div class="qrbox"><canvas id="answerQR"></canvas></div>
+      <div class="row"><button id="btnCopyAnswer">Copy code</button></div>
+    </div>
+    <p id="camStatus" class="status"></p>
+  </div>
+</section>
+
+<!-- ============ controller: live ============ -->
+<section id="ctrlLive" class="screen live" hidden>
+  <div class="view" id="remoteView">
+    <video id="remoteVideo" playsinline muted autoplay></video>
+    <div class="topbar"><span id="liveChip" class="chip">connecting…</span><button id="btnDisconnect" class="mini" title="Disconnect">✕</button></div>
+    <div id="flash" class="flash"></div>
+  </div>
+  <div id="zoomRow" class="zoomrow" hidden><span>🔍</span><input id="zoom" type="range" min="1" max="1" step="0.1" value="1"><b id="zoomVal">1×</b></div>
+  <div class="ctrlbar">
+    <button id="btnFlip" class="round" title="Switch camera" hidden>🔄</button>
+    <button id="btnQuality" class="round txt" title="Photo size">Full</button>
+    <button id="btnSnap" class="shutter" title="Take a photo">📷</button>
+    <button id="btnTorch" class="round" title="Torch" hidden>🔦</button>
+    <button id="btnGallery" class="round" title="Photos">🖼</button>
+  </div>
+  <div id="strip" class="strip"></div>
+</section>
+
+<!-- ============ camera: live ============ -->
+<section id="camLive" class="screen scroll center" hidden>
+  <div class="wrap">
+    <div class="view small"><video id="camLivePreview" playsinline muted autoplay></video></div>
+    <p id="camLiveStatus" class="big"><span class="dot-ok">●</span> Streaming to the remote phone</p>
+    <div class="row"><button id="btnDim">🌙 Dim the screen</button><button id="btnStop">⏹ Stop</button></div>
+    <p class="hint">Leave this page open with the screen on — if the phone locks, the camera stops. Plug it in for long sessions.</p>
+  </div>
+</section>
+
+<!-- ============ overlays ============ -->
+<div id="scanOverlay" class="overlay" hidden>
+  <video id="scanVideo" playsinline muted autoplay></video>
+  <div class="reticle big"></div>
+  <p id="scanMsg" class="scanmsg">Point at the QR code on the camera phone</p>
+  <button id="btnScanCancel" class="ghost">Cancel</button>
+</div>
+
+<div id="gallery" class="overlay solid" hidden>
+  <header class="bar"><button id="btnGalleryClose" class="back">‹ Back</button><b>Photos</b><span class="spacer"></span><button id="btnClearAll" class="link">Delete all</button></header>
+  <div id="galleryGrid" class="grid"></div>
+  <p id="galleryEmpty" class="hint center-text">No photos yet.</p>
+</div>
+
+<div id="lightbox" class="overlay solid" hidden>
+  <img id="lbImg" alt="">
+  <div class="row lbbar"><button id="lbSave">⬇ Save</button><button id="lbShare">↗ Share</button><button id="lbDelete">🗑 Delete</button><button id="lbClose">Close</button></div>
+</div>
+
+<div id="dim" class="dim" hidden><p>Tap to wake</p></div>
+<div id="toast" class="toast" hidden></div>
+
+<script src="../version.js"></script>
+<script src="vendor/fflate.js"></script>
+<script src="vendor/qrcode.js"></script>
+<script src="pairing.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

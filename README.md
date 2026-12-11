@@ -4,7 +4,23 @@ Turn an Android phone into a LAN camera and control it from a Python app, a brow
 
 * **Web app (PWA)**: just a web page, nothing to build, installable and fully offline after the first load. Open it on the phone: https://dn-scribe.github.io/webcam/
 * **Android app** (native Java, `android/`): a real background webcam that keeps running with the screen locked. See [Which phone client should I use?](#which-phone-client-should-i-use)
+* **Two phones, no PC:** [phone ⇄ phone camera](#-two-phones-no-pc-phone--phone-camera): one phone is the camera, the other the remote (live view, snapshots, zoom). Just a web page: https://dn-scribe.github.io/webcam/duo/
 * **Protocol & design details:** [docs/SPEC.md](docs/SPEC.md) · **Android app:** [docs/ANDROID.md](docs/ANDROID.md)
+
+## 📱⇄📷 Two phones, no PC (phone ⇄ phone camera)
+
+<img src="docs/duo-qr.svg" alt="QR code for https://dn-scribe.github.io/webcam/duo/" width="190" align="right">
+
+Use a second phone as a **remote-controlled camera**: one phone is the camera, the other is the remote with live view, **snapshots** and **zoom** (when the camera supports it). It is a single web page — no PC, no hub, no server, no account, no app to install. Scan the QR code (or open **https://dn-scribe.github.io/webcam/duo/**) on **both** phones.
+
+1. Put both phones on the same network — easiest: switch on the **hotspot** on one phone and join it with the other (any shared Wi-Fi works too).
+2. On the phone you will hold press **📱 Control**: a QR code appears.
+3. On the other phone scan that code with its normal camera app (or open the page and press **📷 Camera** and show the code to it). The page opens, asks for the camera, and then shows a QR code of its own.
+4. On the controlling phone press **Scan the camera phone's code** and point it at that. Connected: live video, 📷 snapshots (saved on the remote, full sensor size or a fast ≤1920 px copy), 🔍 zoom slider + pinch, torch, switch camera.
+
+The two QR codes are the whole "pairing server": they carry the WebRTC connection details (about 250 characters each), then video and photos flow **directly phone-to-phone** over the LAN, encrypted (DTLS), so nothing leaves your network and nobody on it can join without having seen the code. Install the page (**Install**, or *Add to Home screen*) once and it also works with no internet at all, e.g. on a hotspot with no data.
+
+**Limits:** the camera phone must keep the page open with the screen on (a web page cannot run with the screen locked: use the **Dim** button, and plug it in; for a real always-on camera use the [Android app](#which-phone-client-should-i-use)). Both phones must be on the same network without "client/AP isolation" and without a VPN. Zoom/torch appear only if the camera exposes them. To reconnect after a drop, pair again (one scan each way). Design, protocol and troubleshooting: [docs/DUO.md](docs/DUO.md).
 
 ## How it works
 
@@ -214,6 +230,7 @@ android/  Makefile                  native Android app (foreground-service webca
 index.html style.css app.js          PWA: UI, camera, library, hub client, LAN scan
 sw.js manifest.webmanifest icons/    offline + install
 version.js                           single source of the app version (+ CI build id)
+duo/                                 phone ⇄ phone camera page (WebRTC, QR pairing), served at /duo/
 python/webcam_hub.py                 hub: WSS server, CA, Python API, CLI, HTTP API
 python/viewer.html                   browser viewer served by the hub
 python/requirements.txt              websockets, cryptography, (qrcode)

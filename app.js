@@ -739,8 +739,8 @@ document.addEventListener('visibilitychange', () => { if (document.visibilitySta
 // ---------- service worker / versions / install ----------
 let reg = null, deferredInstall = null;
 async function clearAllAndReload() {
-  try { for (const k of await caches.keys()) await caches.delete(k); } catch {}
-  try { for (const r of await navigator.serviceWorker.getRegistrations()) await r.unregister(); } catch {}
+  try { for (const k of await caches.keys()) if (k.startsWith('webcam-')) await caches.delete(k); } catch {}
+  try { for (const r of await navigator.serviceWorker.getRegistrations()) if (!r.scope.includes('/duo/')) await r.unregister(); } catch {}
   location.reload();
 }
 async function initSW() {

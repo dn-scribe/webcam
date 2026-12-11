@@ -24,6 +24,7 @@ jobs:
         run: |
           mkdir _site
           cp -r index.html style.css app.js sw.js version.js manifest.webmanifest icons .nojekyll _site/
+          cp -r duo _site/duo && rm -rf _site/duo/test       # the phone-to-phone page: /duo/
       - uses: actions/configure-pages@v5
         with: { enablement: true }
       - uses: actions/upload-pages-artifact@v3

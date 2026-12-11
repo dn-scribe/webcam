@@ -13,6 +13,7 @@
 #   make watch            babysit the phone from here: restart the app if the camera service is not in the foreground
 #   make check            compile-check everything against android.jar (no SDK needed)
 #   make test-protocol    the real Java protocol code against the real Python hub (no SDK, no phone)
+#   make test-duo         end-to-end test of the phone-to-phone page (duo/): two Chromium 'phones'   [CHROMIUM=/path/to/chrome]
 #   make deploy-gil       rsync the tree to the build/test machine and build+install there   [REMOTE=printer@gil.home]
 APP_ID       := io.github.dnscribe.webcam
 VERSION      := $(shell sed -n 's/.*APP_VERSION = "\([^"]*\)".*/\1/p' version.js)
@@ -67,7 +68,7 @@ KS_PASS ?= android
 KS_ALIAS ?= webcam
 JAVAC := javac --release 11 -Xlint:-options -Xlint:-deprecation
 
-.PHONY: help apk install run stop kill uninstall logs shot devices sdk check test-protocol clean deploy-gil libs sdk-check keystore \
+.PHONY: help apk install run stop kill uninstall logs shot devices sdk check test-protocol test-duo clean deploy-gil libs sdk-check keystore \
         provision provision-status phone-info dev lock wake watch wifi-adb
 .DEFAULT_GOAL := help
 
@@ -231,6 +232,9 @@ test-protocol: libs
 	$(JAVAC) -d $(BUILD)/test -cp $(OKHTTP):$(OKIO):$(JSONJAR) $(CORE_SRC) android/test/Harness.java android/test/UnitTests.java
 	java -cp $(BUILD)/test:$(OKHTTP):$(OKIO):$(JSONJAR) UnitTests
 	python3 android/test/driver.py $(BUILD)/test $(OKHTTP):$(OKIO):$(JSONJAR)
+
+test-duo:
+	python3 duo/test/e2e.py
 
 clean:
 	rm -rf $(BUILD)
