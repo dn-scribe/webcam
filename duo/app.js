@@ -219,7 +219,7 @@
     let m; try { m = JSON.parse(data); } catch (e) { return; }
     switch (m.t) {
       case 'caps': S.caps = m; S.facing = m.facing || S.facing; buildControls(); break;
-      case 'state': Object.assign(S.state, m); syncControls(); break;
+      case 'state': Object.assign(S.state, m); syncControls(); syncPanel(m.cur); break;
       case 'photo': S.incoming = { meta: m, parts: [], got: 0 }; break;
       case 'error': toast('Camera phone: ' + m.msg, true); endSnap(); break;
       case 'pong': S.lastPong = Date.now(); S.rtt = Date.now() - m.ts; setChip(`live · ${S.rtt} ms`, 'ok'); break;
@@ -227,8 +227,47 @@
     }
   }
 
+  function buildPanel() {
+    const ctl = S.caps.ctl || { ranges: {}, modes: {}, res: [] }, cur = S.cur = Object.assign({}, S.caps.cur), box = $('#camPanel');
+    const any = Object.keys(ctl.ranges).length || Object.keys(ctl.modes).length || ctl.res.length > 1;
+    $('#btnCamSet').hidden = !any; if (!any) box.hidden = true;
+    box.innerHTML = '';
+    const head = document.createElement('div'); head.className = 'chead'; head.innerHTML = '<span>Camera controls</span>';
+    const x = document.createElement('button'); x.className = 'mini'; x.textContent = '✕'; x.onclick = () => { box.hidden = true; $('#btnCamSet').classList.remove('on'); };
+    head.append(x); box.append(head);
+    const row = (label) => { const r = document.createElement('div'); r.className = 'crow'; const l = document.createElement('span'); l.textContent = label; r.append(l); box.append(r); return r; };
+    const set = (k, v) => { cur[k] = v; send({ t: 'set', adv: { [k]: v } }); };
+    if (ctl.res.length > 1) {
+      const r = row('Resolution'), sel = document.createElement('select'); sel.dataset.k = 'res';
+      for (const o of ctl.res) sel.add(new Option(o.replace('x', ' × '), o));
+      sel.value = cur.res; sel.onchange = () => set('res', sel.value); r.append(sel);
+    }
+    for (const [k, d] of Object.entries(ctl.modes)) {
+      const r = row(MODE_LABEL[k] || k), sel = document.createElement('select'); sel.dataset.k = k;
+      for (const o of d.options) sel.add(new Option(o, o));
+      sel.value = cur[k] ?? d.value; sel.onchange = () => set(k, sel.value); r.append(sel);
+    }
+    for (const [k, d] of Object.entries(ctl.ranges)) {
+      const r = row(RANGE_LABEL[k] || k), inp = document.createElement('input'), out = document.createElement('b');
+      Object.assign(inp, { type: 'range', min: d.min, max: d.max, step: d.step }); inp.dataset.k = k; inp.value = cur[k] ?? d.value;
+      const fmt = () => { const t = (+inp.value).toFixed(d.step < 1 ? 2 : 0); out.textContent = t.includes('.') ? t.replace(/\.?0+$/, '') : t; }; inp._fmt = fmt;
+      fmt(); let t = 0;
+      inp.oninput = () => { fmt(); if (Date.now() - t > 120) { t = Date.now(); set(k, +inp.value); } };
+      inp.onchange = () => set(k, +inp.value); r.append(inp, out);
+    }
+  }
+  const RANGE_LABEL = { exposureCompensation: 'Exposure', exposureTime: 'Shutter time', iso: 'ISO', colorTemperature: 'Colour temp (K)', focusDistance: 'Focus distance', brightness: 'Brightness', contrast: 'Contrast', saturation: 'Saturation', sharpness: 'Sharpness' };
+  const MODE_LABEL = { focusMode: 'Focus', exposureMode: 'Exposure mode', whiteBalanceMode: 'White balance' };
+  function syncPanel(cur) {
+    if (!cur) return; Object.assign(S.cur ||= {}, cur);
+    for (const el of document.querySelectorAll('#camPanel [data-k]')) {
+      const v = cur[el.dataset.k]; if (v === undefined || document.activeElement === el) continue;
+      el.value = v; if (el._fmt) el._fmt();
+    }
+  }
+
   function buildControls() {
-    const c = S.caps, z = $('#zoom');
+    const c = S.caps, z = $('#zoom'); buildPanel();
     $('#zoomRow').hidden = !c.zoom;
     if (c.zoom) { z.min = c.zoom.min; z.max = c.zoom.max; z.step = c.zoom.step || 0.1; z.value = c.zoom.value ?? c.zoom.min; S.state.zoom = +z.value; }
     $('#btnTorch').hidden = !c.torch; $('#btnFlip').hidden = !c.flip;
@@ -253,7 +292,7 @@
   function initPinch() {
     const view = $('#remoteView'), pts = new Map(); let d0 = 0, z0 = 1;
     const dist = () => { const [a, b] = [...pts.values()]; return Math.hypot(a.x - b.x, a.y - b.y); };
-    view.addEventListener('pointerdown', (e) => { if (e.target.closest('button')) return; pts.set(e.pointerId, { x: e.clientX, y: e.clientY }); if (pts.size === 2) { d0 = dist(); z0 = S.state.zoom || (S.caps.zoom && S.caps.zoom.min) || 1; } });
+    view.addEventListener('pointerdown', (e) => { if (e.target.closest('button, #camPanel')) return; pts.set(e.pointerId, { x: e.clientX, y: e.clientY }); if (pts.size === 2) { d0 = dist(); z0 = S.state.zoom || (S.caps.zoom && S.caps.zoom.min) || 1; } });
     view.addEventListener('pointermove', (e) => { if (!pts.has(e.pointerId)) return; pts.set(e.pointerId, { x: e.clientX, y: e.clientY }); if (pts.size === 2 && S.caps.zoom && d0) sendZoom(z0 * dist() / d0); });
     const end = (e) => { pts.delete(e.pointerId); if (pts.size < 2) d0 = 0; };
     view.addEventListener('pointerup', end); view.addEventListener('pointercancel', end);
@@ -329,12 +368,45 @@
   }
 
   function trackCaps() { try { return S.track.getCapabilities ? S.track.getCapabilities() : {}; } catch (e) { return {}; } }
+  // Extra controls the remote can drive, straight from the track's capabilities (shown only when the camera has them).
+  const RANGES = { exposureCompensation: 'Exposure', exposureTime: 'Shutter time', iso: 'ISO', colorTemperature: 'Colour temp (K)', focusDistance: 'Focus distance', brightness: 'Brightness', contrast: 'Contrast', saturation: 'Saturation', sharpness: 'Sharpness' };
+  const MODES = { focusMode: 'Focus', exposureMode: 'Exposure mode', whiteBalanceMode: 'White balance' };
+  const RES = [[3840, 2160], [2560, 1440], [1920, 1080], [1280, 720], [854, 480], [640, 480]];
+  const MANUAL_FOR = { focusDistance: ['focusMode', 'manual'], colorTemperature: ['whiteBalanceMode', 'manual'], exposureTime: ['exposureMode', 'manual'], iso: ['exposureMode', 'manual'] };
+  function describeCtl() {
+    const c = trackCaps(), st = S.track.getSettings(), out = { ranges: {}, modes: {}, res: [] };
+    for (const k of Object.keys(RANGES)) if (c[k] && typeof c[k].min === 'number' && c[k].max > c[k].min) out.ranges[k] = { min: c[k].min, max: c[k].max, step: c[k].step || (c[k].max - c[k].min) / 100, value: st[k] ?? c[k].min };
+    for (const k of Object.keys(MODES)) if (Array.isArray(c[k]) && c[k].length > 1) out.modes[k] = { options: c[k], value: st[k] };
+    if (c.width && c.height) out.res = RES.filter(([w, h]) => w <= c.width.max && h <= c.height.max && w >= (c.width.min || 0)).map(([w, h]) => `${w}x${h}`);
+    return out;
+  }
+  function readCtl() {
+    const st = S.track.getSettings(), v = {};
+    for (const k of [...Object.keys(RANGES), ...Object.keys(MODES)]) if (st[k] !== undefined) v[k] = st[k];
+    v.res = `${st.width}x${st.height}`;
+    return v;
+  }
+  async function applyCtl(a) {
+    const c = trackCaps(), adv = {};
+    for (const [k, val] of Object.entries(a || {})) {
+      if (RANGES[k] && c[k] && typeof val === 'number') {
+        adv[k] = clamp(val, c[k].min, c[k].max);
+        const [mk, mv] = MANUAL_FOR[k] || [];
+        if (mk && Array.isArray(c[mk]) && c[mk].includes(mv)) adv[mk] = mv;
+      } else if (MODES[k] && Array.isArray(c[k]) && c[k].includes(val)) adv[k] = val;
+    }
+    if (Object.keys(adv).length) await S.track.applyConstraints({ advanced: [adv] });
+    if (typeof (a || {}).res === 'string' && /^\d+x\d+$/.test(a.res)) {
+      const [w, h] = a.res.split('x').map(Number);
+      await S.track.applyConstraints({ width: { ideal: w }, height: { ideal: h } });
+    }
+  }
   function sendCaps() {
     const c = trackCaps(), st = S.track.getSettings();
     send({ t: 'caps', zoom: c.zoom ? { min: c.zoom.min, max: c.zoom.max, step: c.zoom.step || 0.1, value: st.zoom || c.zoom.min } : null,
-      torch: !!c.torch, flip: S.canFlip, facing: S.facing, w: st.width, h: st.height, photo: 'ImageCapture' in window });
+      torch: !!c.torch, flip: S.canFlip, facing: S.facing, w: st.width, h: st.height, photo: 'ImageCapture' in window, ctl: describeCtl(), cur: readCtl() });
   }
-  function sendState() { const st = S.track.getSettings(); send({ t: 'state', zoom: st.zoom, torch: !!st.torch, facing: S.facing }); }
+  function sendState() { const st = S.track.getSettings(); send({ t: 'state', zoom: st.zoom, torch: !!st.torch, facing: S.facing, cur: readCtl() }); }
 
   async function doSet(m) {
     if (m.facing && m.facing !== S.facing) {
@@ -342,6 +414,7 @@
       const sender = S.pc.getSenders().find((s) => s.track && s.track.kind === 'video') || S.pc.getSenders()[0];
       await sender.replaceTrack(S.track); sendCaps(); return;
     }
+    if (m.adv) { await applyCtl(m.adv); sendState(); if (m.adv.res) sendCaps(); return; }
     const adv = {};
     if (typeof m.zoom === 'number') { const z = trackCaps().zoom; if (z) adv.zoom = clamp(m.zoom, z.min, z.max); }
     if (typeof m.torch === 'boolean' && trackCaps().torch) adv.torch = m.torch;
@@ -438,6 +511,7 @@
     $('#btnCopyAnswer').onclick = () => navigator.clipboard.writeText(S.answerCode).then(() => toast('Code copied'), () => toast('Could not copy', true));
 
     $('#btnSnap').onclick = snap;
+    $('#btnCamSet').onclick = () => { const b = $('#camPanel'); b.hidden = !b.hidden; $('#btnCamSet').classList.toggle('on', !b.hidden); };
     $('#zoom').oninput = (e) => sendZoom(+e.target.value);
     $('#btnTorch').onclick = () => send({ t: 'set', torch: !S.state.torch });
     $('#btnFlip').onclick = () => send({ t: 'set', facing: S.facing === 'user' ? 'environment' : 'user' });

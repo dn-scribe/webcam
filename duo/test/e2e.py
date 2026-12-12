@@ -75,10 +75,15 @@ def relay_log(): return json.loads(urllib.request.urlopen(f"http://127.0.0.1:{RP
 SPY = """(() => {
   const proto = MediaStreamTrack.prototype, cap = proto.getCapabilities, set = proto.getSettings, apply = proto.applyConstraints;
   window.__applied = []; window.__zoom = 1; window.__torch = false;
-  proto.getCapabilities = function () { const c = cap.call(this); if (this.kind === 'video') { c.zoom = { min: 1, max: 5, step: 0.1 }; c.torch = true; } return c; };
-  proto.getSettings = function () { const s = set.call(this); if (this.kind === 'video') { s.zoom = window.__zoom; s.torch = window.__torch; } return s; };
+  window.__cur = { exposureCompensation: 0, colorTemperature: 5000, focusMode: 'continuous', whiteBalanceMode: 'continuous', focusDistance: 0.5 };
+  const EXTRA = k => k in window.__cur;
+  proto.getCapabilities = function () { const c = cap.call(this); if (this.kind === 'video') { c.zoom = { min: 1, max: 5, step: 0.1 }; c.torch = true;
+    c.exposureCompensation = { min: -3, max: 3, step: 0.5 }; c.colorTemperature = { min: 2800, max: 7500, step: 100 }; c.focusDistance = { min: 0.1, max: 2, step: 0.05 };
+    c.focusMode = ['continuous', 'manual']; c.whiteBalanceMode = ['continuous', 'manual']; } return c; };
+  proto.getSettings = function () { const s = set.call(this); if (this.kind === 'video') { s.zoom = window.__zoom; s.torch = window.__torch; Object.assign(s, window.__cur); } return s; };
   proto.applyConstraints = function (c) { const adv = (c && c.advanced && c.advanced[0]) || {};
-    if ('zoom' in adv || 'torch' in adv) { window.__applied.push(adv); if ('zoom' in adv) window.__zoom = adv.zoom; if ('torch' in adv) window.__torch = adv.torch; return Promise.resolve(); }
+    if ('zoom' in adv || 'torch' in adv || Object.keys(adv).some(EXTRA)) { window.__applied.push(adv); if ('zoom' in adv) window.__zoom = adv.zoom; if ('torch' in adv) window.__torch = adv.torch;
+      for (const k of Object.keys(adv)) if (EXTRA(k)) window.__cur[k] = adv[k]; return Promise.resolve(); }
     return apply.call(this, c); };
 })();"""
 
@@ -156,6 +161,26 @@ with sync_playwright() as p:
     ctl.click("#btnTorch")
     cam.wait_for_function("window.__applied.some(a => a.torch === true)", timeout=5000)
     check("torch command reaches the camera phone", True)
+
+    # ---- camera controls on the remote (generated from what the camera reports)
+    ctl.wait_for_function("!document.getElementById('btnCamSet').hidden", timeout=5000)
+    check("remote shows a camera-controls button when the camera has controls", True)
+    ctl.click("#btnCamSet")
+    check("panel lists exposure, colour temperature, focus distance, focus and white balance",
+          all(ctl.locator(f'#camPanel [data-k="{k}"]').count() == 1 for k in ("exposureCompensation", "colorTemperature", "focusDistance", "focusMode", "whiteBalanceMode")))
+    ctl.screenshot(path=str(SHOTS / "6-controller-camera-controls.png"))
+    ctl.evaluate("(() => { const e = document.querySelector('#camPanel [data-k=exposureCompensation]'); e.value = 1.5; e.dispatchEvent(new Event('change')); })()")
+    cam.wait_for_function("window.__cur.exposureCompensation === 1.5", timeout=5000)
+    check("exposure slider reaches the camera phone and is applied", True)
+    ctl.select_option('#camPanel [data-k="focusMode"]', "manual")
+    cam.wait_for_function("window.__cur.focusMode === 'manual'", timeout=5000)
+    check("focus mode select reaches the camera phone", True)
+    ctl.evaluate("(() => { const e = document.querySelector('#camPanel [data-k=colorTemperature]'); e.value = 3200; e.dispatchEvent(new Event('change')); })()")
+    cam.wait_for_function("window.__cur.colorTemperature === 3200 && window.__cur.whiteBalanceMode === 'manual'", timeout=5000)
+    check("setting colour temperature also switches white balance to manual", True)
+    ctl.wait_for_function("document.querySelector('#camPanel [data-k=whiteBalanceMode]').value === 'manual'", timeout=5000)
+    check("the remote's panel follows the camera's real state", True)
+    ctl.click("#btnCamSet")
 
     # ---- disconnect from the remote: the camera phone offers a fresh code by itself
     ctl.once("dialog", lambda d: d.accept())
